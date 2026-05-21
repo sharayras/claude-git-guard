@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# ============================================================================
+# git-guard - a safety wrapper for `git`
+# ============================================================================
+#
+# Intercepts DESTRUCTIVE git commands and blocks them with an explanatory
+# message. Every other git command is delegated to the real binary.
+#
+# WHY THIS EXISTS
+#   Claude Code PreToolUse hooks are NOT applied to sub-agents
+#   (anthropics/claude-code#27661). A sub-agent can therefore run
+#   `git stash` / `git reset --hard` without ever hitting a guard hook.
+#   This wrapper operates at the OS level (PATH resolution): it applies to
+#   EVERY process - sub-agents included.
+#
+# INSTALL
+#   1. Place this script in a directory early on your PATH, named `git`.
+#      On Git Bash, `~/bin` is already first on PATH - just drop it there.
+#   2. chmod +x ~/bin/git
+#   3. Open a new shell - `which git` should now point to the wrapper.
+#
+#   See install.sh for an automated installer.
+#
+# ONE-OFF BYPASS (legitimate use)
+#   GIT_GUARD_OFF=1 git stash        # bypass the wrapper for one command
+#
+# FAIL-SAFE
+#   When in doubt (real git not found, ambiguous parsing) the wrapper
+#   delegates to the real git instead of blocking. It blocks ONLY when it
+#   is CERTAIN it has identified a destructive command.
+#
+# BLOCKED COMMANDS
+#   git stash             (except list / show / apply / drop)
+#   git stash pop|save|push|clear
+#   git reset --hard
+#   git restore           (except a bare --staged, which only unstages)
+#   git checkout -- <files>
+#   git push --force | -f | --force-with-lease
+#   git clean -f | -fd | -fx ...
+#   git branch -D
+# ============================================================================
+
+# --- 1. Locate the real git binary (excluding this wrapper) -----------------
+self_path="$0"
+case "$self_path" in
+  */*) self_dir="$(cd "$(dirname "$self_path")" 2>/dev/null && pwd)" ;;
+  *)   self_dir="" ;;
+esac
+
+real_git=""
+old_ifs="$IFS"
+IFS=':'
+for d in $PATH; do
+  [ -n "$d" ] || continue
+  cand="$d/git"
+  [ -x "$cand" ] || continue
+  # never re-invoke ourselves
+  if [ -n "$self_dir" ] && [ "$d" = "$self_dir" ]; then
+    continue
+  fi
+  real_git="$cand"
+  break
+done
+IFS="$old_ifs"
+
+# Fail-safe: without the real git there is nothing useful we can do.
+if [ -z "$real_git" ]; then
+  echo "git-guard: real 'git' binary not found on PATH." >&2
+  echo "git-guard: check your git installation." >&2
+  exit 127
+fi
+
+# --- 2. Explicit bypass -----------------------------------------------------
+if [ "${GIT_GUARD_OFF:-}" = "1" ]; then
+  exec "$real_git" "$@"
+fi
+
+# Remember the original command line (for the block message).
+guard_orig="$*"
+
+# --- 3. Identify the git sub-command (skipping global options) --------------
+subcmd=""
+subcmd_idx=-1
+idx=0
+skip_next=0
+for arg in "$@"; do
+  if [ "$skip_next" = "1" ]; then
+    skip_next=0
+    idx=$((idx + 1))
+    continue
+  fi
+  case "$arg" in
+    -C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix)
+      skip_next=1 ;;                       # global option with separate value
+    --*=*|-*)
+      : ;;                                  # attached global option or flag
+    *)
+      subcmd="$arg"; subcmd_idx=$idx; break ;;
+  esac
+  idx=$((idx + 1))
+done
+
+# No sub-command (e.g. `git --version`, `git`) -> nothing to guard, delegate.
+if [ -z "$subcmd" ]; then
+  exec "$real_git" "$@"
+fi
+
+# --- 4. Collect the arguments AFTER the sub-command -------------------------
+rest=()
+i=0
+for arg in "$@"; do
+  if [ "$i" -gt "$subcmd_idx" ]; then
+    rest+=("$arg")
+  fi
+  i=$((i + 1))
+done
+
+# --- 5. Helpers -------------------------------------------------------------
+guard_block() {
+  # $1 = reason
+  {
+    echo "==============================================================="
+    echo " git-guard: DESTRUCTIVE COMMAND BLOCKED"
+    echo "   git $guard_orig"
+    echo ""
+    echo " Reason: $1"
+    echo ""
+    echo " Alternatives:"
+    echo "   - git worktree add <path>  (isolate without touching the tree)"
+    echo "   - git commit               (create a clean restore point)"
+    echo "   - ask the parent / the user"
+    echo ""
+    echo " One-off bypass (if legitimate): GIT_GUARD_OFF=1 git ..."
+    echo "==============================================================="
+  } >&2
+  exit 1
+}
+
+rest_has() {
+  # $1 = value to find in "${rest[@]}"
+  local needle="$1" x
+  for x in "${rest[@]}"; do
+    [ "$x" = "$needle" ] && return 0
+  done
+  return 1
+}
+
+# --- 6. Blocking rules ------------------------------------------------------
+case "$subcmd" in
+  stash)
+    action="${rest[0]:-}"
+    case "$action" in
+      list|show|apply|drop)
+        : ;;                               # consultation / recovery -> OK
+      ""|push|save|pop|clear|create|store|branch)
+        guard_block "git stash (create/pop/clear) discards uncommitted work."
+        ;;
+      *)
+        # unknown form -> block by precaution (stash is dangerous)
+        guard_block "git stash: unrecognized form, blocked as a precaution."
+        ;;
+    esac
+    ;;
+  reset)
+    if rest_has "--hard"; then
+      guard_block "git reset --hard permanently overwrites the working tree."
+    fi
+    ;;
+  restore)
+    # `git restore --staged <f>` only unstages (non-destructive). Allowed IF
+    # --staged is present AND no --worktree. Otherwise destructive.
+    if rest_has "--staged" && ! rest_has "--worktree" && ! rest_has "-W"; then
+      :                                    # pure unstage -> OK
+    else
+      guard_block "git restore overwrites working tree modifications."
+    fi
+    ;;
+  checkout)
+    # `git checkout -- <files>` discards changes. Block if `--` is present.
+    if rest_has "--"; then
+      guard_block "git checkout -- <files> discards local modifications."
+    fi
+    ;;
+  push)
+    if rest_has "--force" || rest_has "-f" || rest_has "--force-with-lease"; then
+      guard_block "git push --force can overwrite remote history."
+    fi
+    ;;
+  clean)
+    for x in "${rest[@]}"; do
+      case "$x" in
+        -f|--force|-*f*)
+          guard_block "git clean -f permanently deletes untracked files."
+          ;;
+      esac
+    done
+    ;;
+  branch)
+    if rest_has "-D"; then
+      guard_block "git branch -D force-deletes an unmerged branch."
+    fi
+    ;;
+esac
+
+# --- 7. Non-destructive command -> delegate to the real git -----------------
+exec "$real_git" "$@"
